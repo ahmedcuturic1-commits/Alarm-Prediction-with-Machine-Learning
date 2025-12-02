@@ -1,0 +1,144 @@
+import pandas as pd
+import numpy as np
+from sklearn.preprocessing import LabelEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.metrics import classification_report, roc_auc_score, mean_absolute_error, mean_squared_error
+import warnings
+warnings.filterwarnings("ignore")
+
+# ============================================================
+
+# ============================================================
+path = r"E:\alarmlist_2025_08_04_11_04.xlsx"
+
+df = pd.read_excel(path)
+
+# Clean column names
+df.columns = [c.strip().replace(" ", "_").replace("-", "_") for c in df.columns]
+
+# Identify timestamp column
+timestamp_cols = [c for c in df.columns if "time" in c.lower()]
+if len(timestamp_cols) == 0:
+    raise ValueError("No timestamp column found!")
+timestamp_col = timestamp_cols[0]
+df[timestamp_col] = pd.to_datetime(df[timestamp_col], errors="coerce")
+
+# Drop rows with invalid timestamps
+df = df.dropna(subset=[timestamp_col])
+
+# Sort by device and timestamp
+device_col = df.columns[0]   # assume first column = device
+severity_col = [c for c in df.columns if "severity" in c.lower()][0]
+df = df.sort_values([device_col, timestamp_col])
+
+# ============================================================
+
+# ============================================================
+# Only create next alarm for devices with >1 alarm
+df["NextTimestamp"] = df.groupby(device_col)[timestamp_col].shift(-1)
+df["NextSeverity"] = df.groupby(device_col)[severity_col].shift(-1)
+df["TimeToNext"] = (df["NextTimestamp"] - df[timestamp_col]).dt.total_seconds()
+
+# Some devices may have only 1 alarm → fill NaN in TimeToNext with median
+median_time = df["TimeToNext"].median()
+df["TimeToNext"] = df["TimeToNext"].fillna(median_time)
+df["NextSeverity"] = df["NextSeverity"].fillna("None")  # placeholder
+
+# ============================================================
+
+# ============================================================
+X_minutes = 10
+X_seconds = X_minutes * 60
+
+df["CriticalSoon"] = (
+    (df["NextSeverity"].astype(str).str.lower() == "critical") &
+    (df["TimeToNext"] <= X_seconds)
+).astype(int)
+
+# ============================================================
+
+# ============================================================
+# Time since previous alarm
+df["PrevTimestamp"] = df.groupby(device_col)[timestamp_col].shift(1)
+df["TimeSincePrev"] = (df[timestamp_col] - df["PrevTimestamp"]).dt.total_seconds()
+df["TimeSincePrev"] = df["TimeSincePrev"].fillna(df["TimeSincePrev"].median())
+
+# Temporal features
+df["Hour"] = df[timestamp_col].dt.hour
+df["DayOfWeek"] = df[timestamp_col].dt.weekday
+
+# Encode categorical features
+enc_sev = LabelEncoder()
+df["SeverityEnc"] = enc_sev.fit_transform(df[severity_col].astype(str))
+
+enc_dev = LabelEncoder()
+df["DeviceEnc"] = enc_dev.fit_transform(df[device_col].astype(str))
+
+# Previous severity encoded
+df["PrevSeverityEnc"] = df.groupby(device_col)["SeverityEnc"].shift(1).fillna(-1)
+
+# ============================================================
+
+# ============================================================
+feature_cols = ["SeverityEnc", "DeviceEnc", "Hour", "DayOfWeek", "TimeSincePrev", "PrevSeverityEnc"]
+X = df[feature_cols]
+y1 = df["CriticalSoon"]
+y2 = df["TimeToNext"]
+
+if len(X) == 0:
+    raise ValueError("No data available for training! Check your Excel file and preprocessing.")
+
+# ============================================================
+#  TRAIN / TEST SPLITS
+# ============================================================
+X_train1, X_test1, y_train1, y_test1 = train_test_split(X, y1, test_size=0.2, shuffle=False)
+X_train2, X_test2, y_train2, y_test2 = train_test_split(X, y2, test_size=0.2, shuffle=False)
+
+# ============================================================
+#  MODEL TRAINING
+# ============================================================
+clf = RandomForestClassifier(n_estimators=200, random_state=42, class_weight="balanced")
+clf.fit(X_train1, y_train1)
+
+reg = RandomForestRegressor(n_estimators=200, random_state=42)
+reg.fit(X_train2, y_train2)
+
+# ============================================================
+#  MODEL 1 EVALUATION — CRITICAL SOON
+# ============================================================
+pred1 = clf.predict(X_test1)
+prob1 = clf.predict_proba(X_test1)[:, 1]
+
+print("\n=== MODEL 1 — CRITICAL SOON ===")
+print(classification_report(y_test1, pred1))
+print("AUC:", roc_auc_score(y_test1, prob1))
+
+# ============================================================
+#  MODEL 2 EVALUATION — TIME TO NEXT ALARM
+# ============================================================
+pred2 = reg.predict(X_test2)
+
+print("\n=== MODEL 2 — TIME TO NEXT ALARM ===")
+print("MAE (seconds):", mean_absolute_error(y_test2, pred2))
+print("RMSE (seconds):", np.sqrt(mean_squared_error(y_test2, pred2)))
+
+# ============================================================
+#  EXAMPLE PREDICTION
+# ============================================================
+example = X_test1.iloc[[0]]
+critical_prob = clf.predict_proba(example)[0][1]
+time_prediction = reg.predict(example)[0]
+
+print("\n=== Example Prediction ===")
+print("Probability of critical soon:", critical_prob)
+print("Predicted time until next alarm (sec):", time_prediction)
+print("Predicted time (min):", round(time_prediction / 60, 2))
+
+# ============================================================
+#  OPTIONAL: SAVE PREDICTIONS TO EXCEL
+# ============================================================
+df_preds = X_test1.copy()
+df_preds["CriticalSoonProb"] = clf.predict_proba(X_test1)[:, 1]
+df_preds["PredTimeToNext"] = reg.predict(X_test1)
+df_preds.to_excel("/mnt/data/alarms_predictions.xlsx", index=False)
